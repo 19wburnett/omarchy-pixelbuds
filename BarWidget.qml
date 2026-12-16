@@ -32,6 +32,10 @@ BarWidget {
   property bool leftInEar: false
   property bool rightInEar: false
   property var commandQueue: []
+  // Bounds the daemon command pipeline: at most this many requests wait
+  // behind the one in flight, and refresh batches coalesce while pending.
+  readonly property int maxQueuedCommands: 16
+  property bool refreshPending: false
   property bool leftInCase: false
   property bool rightInCase: false
   property bool caseInCase: false
@@ -61,6 +65,7 @@ BarWidget {
 
   onBudsConnectedChanged: {
     if (root.pauseOnDisconnect && root.budsWereConnected && !root.budsConnected) root.pauseMedia()
+    if (!root.budsConnected) root.dropPendingCommands()
     root.budsWereConnected = root.budsConnected
   }
 
@@ -180,6 +185,7 @@ BarWidget {
     root.leftInCase = false
     root.rightInCase = false
     root.caseInCase = false
+    root.dropPendingCommands()
   }
 
   function poll() {
@@ -194,24 +200,55 @@ BarWidget {
     next[name] = value
     root.settings = next
 
-    root.commandQueue.push({ setting: name, value: value })
+    root.enqueueCommand({ setting: name, value: value })
     root.runNextCommand()
   }
 
+  // Writes are latest-wins per setting and reads dedupe against what's
+  // already queued, so a burst (slider drag, popup reopen) can't pile up
+  // stale work behind a slow daemon.
+  function enqueueCommand(command) {
+    for (var i = 0; i < root.commandQueue.length; i++) {
+      var queued = root.commandQueue[i]
+      if (queued.setting !== command.setting) continue
+      if (command.value !== undefined && queued.value !== undefined) {
+        root.commandQueue[i] = command
+        return
+      }
+      if (command.value === undefined && queued.value === undefined) return
+    }
+    if (root.commandQueue.length < root.maxQueuedCommands)
+      root.commandQueue.push(command)
+  }
+
+  // Drop everything still waiting to run. Called when a daemon command
+  // fails, when the buds disconnect, and when state is lost, so stale
+  // settings changes never execute later against a daemon that is gone.
+  function dropPendingCommands() {
+    root.commandQueue = []
+    root.refreshPending = false
+  }
+
   function runNextCommand() {
-    if (commandProc.running || root.commandQueue.length === 0) return
+    if (commandProc.running) return
+    if (root.commandQueue.length === 0) {
+      root.refreshPending = false
+      return
+    }
     var command = root.commandQueue.shift()
     commandProc.pending = JSON.stringify(command)
     commandProc.running = true
   }
 
   function refreshSettings() {
+    if (root.refreshPending) return
+    root.refreshPending = true
     var names = [
       "anc", "eq", "balance", "mono", "multipoint", "ohd",
       "speech_detection", "volume_eq", "volume_exposure", "gestures",
       "gesture_control"
     ]
-    for (var i = 0; i < names.length; i++) root.commandQueue.push({ setting: names[i] })
+    for (var i = 0; i < names.length; i++) root.enqueueCommand({ setting: names[i] })
     root.runNextCommand()
   }
 
@@ -240,6 +277,7 @@ BarWidget {
     command: ["/usr/bin/python3", root.pluginDir + "/pbctl.py", pending]
     stdout: StdioCollector { waitForEnd: true }
     onExited: function(code) {
+      if (code !== 0) root.dropPendingCommands()
       root.runNextCommand()
       commandPoll.restart()
     }
